@@ -11,7 +11,7 @@ LPC=${LPC:-/tmp/claude-0/work/k32/bin/lpc}
 W=${W:-/tmp/linux0-u-tests}
 mkdir -p "$W/bashbin"
 if [ -z "$BASHBIN" ]; then
-  cp "$HERE/../../USR/SH.PAS" "$HERE/../../USR/REGEX.INC" "$W/"
+  cp "$HERE/../../USR/SH.PAS" "$W/"
   (cd "$W" && "$LPC" -3X -q SH.PAS) || exit 2
   cp "$W/SH" "$W/bashbin/bash"
   BASHBIN=$W/bashbin/bash
