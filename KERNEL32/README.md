@@ -1022,6 +1022,50 @@ En mode graphique le noyau n'ecrit plus dans la memoire VGA texte (B8000h,
 MMIO : un VM-exit par ecriture ; `VgaHidden`) : la console texte vit dans
 `VcBuf` et est redessinee au retour en KD_TEXT ou en panique.
 
+**Disque AHCI rapide : IRQ, grosses commandes, groupement, lecture anticipee
+(lot D7-14)** : sous un hyperviseur le cout d'une commande AHCI est son nombre
+d'acces de registres (VM-exits) : avant, chaque bloc de 1 Ko etait une commande
+et l'attente active lisait PxCI/PxIS en boucle (~740 000 acces de registres par
+Mo ecrit, mesure RUNAHCIPERF). Maintenant : (1) fin de commande : courte
+attente EN MEMOIRE (le peripherique ecrit sa FIS D2H, octet 34h, dans la zone
+de reception en RAM : aucun acces de registre, `ahcispin=N` iterations, 2000 par
+defaut), puis par INTERRUPTION : l'IRQ de l'AHCI (GHC.IE, PxIE) accumule PxIS par port et le
+noyau attend en `sti ; hlt` EN GARDANT le verrou noyau (le systeme de fichiers
+suppose l'atomicite sous ce verrou : on ne dort donc pas, on dort le
+processeur ; les IRQ differees du noyau preemptible sont traitees par RunBH,
+une IPI reveille un autre processeur) ; repli par scrutation quand IF est coupe
+(demarrage), si l'IRQ ne vient pas (8 fins de commande sans IRQ : message
+« l'IRQ ne vient pas ») ou avec `ahciirq=0` ; (2) commandes de 8192 secteurs
+(4 Mo, une entree de PRDT : les tampons du noyau sont contigus en physique)
+avec repli par 256 secteurs si une grande commande echoue ; (3) un tampon de
+rebond contigu de 1 Mo : `read`/`write` de peripherique bloc de 1 Mo = UNE
+commande (tampons de 1 Ko du meme intervalle recopies/mis a jour ; `read` et
+`write` de fichier ou de peripherique bloc passent jusqu'a 1 Mo par appel au
+lieu de 64 Ko) ; (4) ecriture differee GROUPEE : les tampons modifies sont
+tries et les blocs consecutifs ecrits en une commande (sync, bdflush, umount,
+pression du cache) ; le cache n'ecrit que quand un candidat a l'eviction est
+modifie, et evince les tampons les PLUS ANCIENS (avant : les plus recents) ;
+(5) LECTURE ANTICIPEE sequentielle : une lecture qui suit la fin de la
+precedente double la fenetre (32 Ko a 512 Ko) et lit les blocs suivants en une
+commande ; cache de 4096 (>= 256 Mo) ou 8192 tampons (>= 512 Mo). S'applique
+aux disques SATA, NVMe et virtio (pas l'IDE en E/S programmees, ni CD, boucle,
+disquette). `bulkio=0` : ancien comportement (commandes de 256 secteurs, un bloc
+par commande, attente active). `/proc/k32perf` : `ahci_commands`, `ahci_kb`,
+`ahci_irq`, `ahci_reg_access`, `ahci_sleep_waits`, `ahci_poll_waits`,
+`readahead_blocks`, `grouped_write_blocks`. Mesures QEMU ich9-ahci
+`-drive cache=writethrough` (TESTS/K/RUNAHCIPERF.SH) : disque brut 1 Mo par
+`write` : 1024 commandes et 742 000 acces de registres par Mo -> 1 commande et
+12 acces par Mo ; fichier ext4 : 1 100 commandes par Mo -> 4 par Mo. Debit
+mesure sous TCG (limite par le processeur emule, pas par l'hote) : brut ecriture
+2 -> 145 Mo/s, lecture 13 -> 640-775 Mo/s ; ext4 ecriture 2 -> 11 Mo/s,
+lecture 10 -> 17 Mo/s. Integrite : 1 Go brut + 512 Mo ext4 ecrits/relus avec
+motif a marqueur par secteur verifie par le noyau ET par l'hote, e2fsck -fn
+propre. Sous VirtualBox reel : NON mesure (les VM-exits sont supprimes mais
+l'IRQ PCI de l'AHCI de VirtualBox et le gain reel restent a verifier).
+Divers : `ls | wc -l` donnant 12 pour 120 entrees n'est pas un defaut du
+noyau (LS.PAS met en colonnes meme dans un tube et tronque a 240 entrees :
+BUGS_NOYAU.md, DEMANDES_E6.md).
+
 **VirtualBox : VMMDev et USB sont ETEINTS par defaut (lot D7-13)** : le
 premier essai sous VirtualBox 7.0.6 (backup-65) a fait disparaitre le pointeur :
 annoncer des « Guest Additions » (ReportGuestInfo + GUEST_CAN_ABSOLUTE) fait
@@ -1302,7 +1346,7 @@ actions `sysinit wait once respawn ctrlaltdel shutdown`) et, sans inittab,
 | `NICE`, `NOHUP`, `TIMEOUT`, `USLEEP`, `PRINTENV`, `TTY`, `NOLOGIN` | `/bin`, `/sbin/nologin` | lancement de commandes, delais, environnement |
 | `IFCONFIG`, `ROUTE`, `PING`, `NSLOOKUP`, `WGET`, `NC` | `/sbin`, `/bin` | reseau : ioctl SIOCGIF*/SIOCSIF*, `/proc/net/*`, sockets (API `SysSocket`, `SysConnect`, `SysSendTo`..., resolveur `SysResolve` : /etc/hosts puis DNS par UDP, `SysServPort`) ; valides sous QEMU (rtl8139 : ping, wget vers un serveur http de l'hote) |
 | `SU`, `MKSWAP`, `SWAPON` (+`swapoff`), `SYSCTL`, `HWCLOCK`, `RENICE`, `WATCH`, `TIME`, `LSMOD` (+`insmod`, `rmmod`) | `/bin`, `/sbin` | identite, zones d'echange, parametres, horloge, priorites, modules (`init_module`/`delete_module` : en attente du noyau) |
-| `REGEX.INC`, `GREP.PAS` (+`egrep`, `fgrep`), `SED.PAS`, `AWK.PAS` | `/bin` | [E2] moteur d'expressions regulieres POSIX (BRE/ERE, extensions GNU, references arriere, `[[:classes:]]`, plus longue correspondance) partage par include ; `grep` (-EFGiHhvwxclLoqsnbrR -e -f -A -B -C -m -a -z --include --exclude, DOS `/I`), `sed` GNU (s y d D p P n N g G h H x q Q l = a i c r R w W b t T z F { }, adresses N $ /re/ \\cREc N~M A,+N A,~N 0,/re/ !, -n -e -f -E -r -i -s -z -l), `awk` POSIX complet (BEGIN/END/plages, fonctions, tableaux associatifs, getline toutes formes, printf, tubes et fichiers, RS regex, ENVIRON/ARGV, -F -v -f) ; essais contre GNU grep/sed et mawk |
+| `GREP.PAS` (+`egrep`, `fgrep`), `SED.PAS`, `AWK.PAS` | `/bin` | [E2] moteur d'expressions regulieres POSIX (BRE/ERE, extensions GNU, references arriere, `[[:classes:]]`, plus longue correspondance) integre dans chacun de ces programmes (plus de fichier d'inclusion) ; `grep` (-EFGiHhvwxclLoqsnbrR -e -f -A -B -C -m -a -z --include --exclude, DOS `/I`), `sed` GNU (s y d D p P n N g G h H x q Q l = a i c r R w W b t T z F { }, adresses N $ /re/ \\cREc N~M A,+N A,~N 0,/re/ !, -n -e -f -E -r -i -s -z -l), `awk` POSIX complet (BEGIN/END/plages, fonctions, tableaux associatifs, getline toutes formes, printf, tubes et fichiers, RS regex, ENVIRON/ARGV, -F -v -f) ; essais contre GNU grep/sed et mawk |
 | `TEST.PAS` | `/bin/test`, `/bin/[` | [E2] conditions POSIX (fichiers, chaines, entiers, -nt -ot -ef, ! ( ) -a -o) |
 | `USERMGR.PAS` | `/sbin/useradd` `userdel` `usermod` `groupadd` `groupdel` `groupmod` `adduser` `addgroup` `deluser` `delgroup` `chpasswd` | [E2] gestion de /etc/passwd, shadow, group (USERMGR_ROOT=dossier : autre racine) |
 | `UTMP.INC`, `WHO.PAS` | `/bin/who`, `users`, `w`, `last` | [E2] utmp/wtmp (struct utmp Linux 384 octets) ecrits par login et init (naissance/mort des sessions, enregistrement de demarrage) |
@@ -1903,6 +1947,39 @@ demarrait bien le systeme installe.
 * Essais (`RUNINST.SH reboot reboot-noeject guard guard-reinstall`) : disque et CD sur
   AHCI, preseed jusqu'a "Redemarrer", reset reel ; avec et sans ejection ; le systeme
   installe arrive dans le terminal, GNOME, KDE ou GEOWORKS ; Reinstaller ; `reinstall=yes`.
+
+### Installation lente : formatage rapide et progression continue
+
+Retour VirtualBox : l'etape 12/13 restait a 3 % pendant plusieurs minutes (mkfs) puis sautait a 100 %.
+
+* **Mesure** (QEMU, disque creux 32 Go sur ich9-ahci, `cache=writethrough`) : l'etape lente etait
+  **mkfs.ext4** (254 s sur 265 s : ecritures de 4 Ko, 512 Mo de tables d'inodes mises a zero) ;
+  extraction du tar 4 s, chargeur 1 s.
+* **Correctif `USR/INSTALL.PAS`** : ecritures groupees de 1 Mo ; une zone a ecrire a zero n'est ecrite
+  que si elle ne l'est pas deja (relecture, disque neuf : aucune ecriture) ; **tables d'inodes
+  paresseuses** sur ext4 (uninit_bg / metadata_csum, comme `lazy_itable_init`) : seul le groupe 0
+  est mis a zero, les autres groupes sont `INODE_UNINIT` sans `ITABLE_ZEROED` (le noyau sait les
+  initialiser, `e2fsck -fn` reste propre) ; journal ecrit par blocs consecutifs. Apres : **ext4 32 Go
+  en 15 s** (installation complete 25 s), ext3/ext2 38 s (les tables sont relues). Au-dela, c'est
+  le noyau : 256 secteurs par commande AHCI (voir `DEMANDES_D7.md`).
+* **Progression** : mkfs ecrit `K32_PROGRESS` (phase, millieme, groupe, groupes ; au plus 6 fois par
+  seconde) ; l'installateur le lit toutes les 100 ms et affiche, sous la barre (qui suit reellement
+  le compteur), `tables d'inodes : groupe 90/92 | 57 % | ecoule 00:25 | reste ~00:18 |` (indicateur
+  d'activite tournant) ; extraction : `fichier /usr/bin/ls : 12/45 Mo | 27 % | ...` ; au moins 4
+  mises a jour par seconde, y compris pendant `sync` (execute dans un fils). Poids de la barre :
+  partitions 3 %, formatage 30 %, montages 2 %, copie 50 %, configuration/noyau/fin 15 %.
+* **Blocage** : une commande dont le compteur avance n'est plus consideree bloquee (`OpTimeout`).
+* Essai : `RUNINST.SH progress` (cle de preseed `mkfsslow=ms` : mkfs ext3 ralenti, operation de 60 s).
+
+### ls : tube et gros dossiers (`USR/LS.PAS`)
+
+`ls /tmp | wc -l` donnait 12 pour 120 entrees : `ls` mettait en colonnes de 80 meme dans un tube et
+tronquait silencieusement a 240 entrees. `USR/LS.PAS` (derive de `../LS.PAS`, qui reste portable)
+ecrit **une entree par ligne quand la sortie n'est pas un terminal** (`TCGETS` echoue), n'a plus
+de limite de 240 (500000 entrees, tri par fusion : 30000 fichiers en 1 s) et affiche
+`ls: liste tronquee` (code 1) au-dela. Famille verifiee : `du`, `tree`, `rm`, `mv`, `find` n'ont pas
+de tableau d'entrees. Essai : `lot4.sh` (dossier de 1000 fichiers : `ls`, `-1`, `-l`, `-a`, `-R`,
+tri, `-C` en tube, terminal via `script`, 300 entrees).
 
 ### Pointeur absolu et diagnostic des entrees (VirtualBox, tablette USB)
 
